@@ -12,7 +12,7 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-const schemaVersion = 8
+const schemaVersion = 9
 
 // Store is the SQLite-backed persistence layer.
 type Store struct {
@@ -190,16 +190,9 @@ func migrate(ctx context.Context, db *sql.DB) error {
 			},
 		},
 		{
-			version: 8,
+			version: 9,
 			statements: []string{
-				`CREATE TABLE IF NOT EXISTS chastisafe_credentials (
-					discord_user_id TEXT PRIMARY KEY,
-					chastisafe_id TEXT NOT NULL DEFAULT '',
-					chastisafe_user TEXT NOT NULL DEFAULT '',
-					secret BLOB NOT NULL,
-					created_at INTEGER NOT NULL DEFAULT (unixepoch()),
-					updated_at INTEGER NOT NULL DEFAULT (unixepoch())
-				)`,
+				`DROP TABLE IF EXISTS chastisafe_credentials`,
 			},
 		},
 	}
