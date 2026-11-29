@@ -51,15 +51,6 @@ type Config struct {
 	WelcomeChannelID string
 	BaseRoleID       string
 	StatsChannelID   string
-
-	// Chastisafe configures the main bot's per-member ChastiSafe login.
-	Chastisafe ChastisafeConfig
-}
-
-// ChastisafeConfig configures the main bot's member-scoped ChastiSafe access.
-type ChastisafeConfig struct {
-	BaseURL  string
-	StoreKey string
 }
 
 // Load reads configuration from .env (when present) and the environment.
@@ -84,10 +75,6 @@ func Load() (*Config, error) {
 		StatsSiteURL:     envOr("STATS_SITE_URL", "https://bdsmlr.zastraea.xyz"),
 		StatsTimezone:    envOr("STATS_TIMEZONE", "UTC"),
 		StatsChannelID:   strings.TrimSpace(os.Getenv("STATS_CHANNEL_ID")),
-		Chastisafe: ChastisafeConfig{
-			BaseURL:  strings.TrimSpace(os.Getenv("CHASTISAFE_BASE_URL")),
-			StoreKey: strings.TrimSpace(os.Getenv("CHASTISAFE_STORE_KEY")),
-		},
 	}
 
 	interval, err := time.ParseDuration(envOr("RSS_POLL_INTERVAL", "1h"))
