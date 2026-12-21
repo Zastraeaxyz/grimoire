@@ -54,26 +54,33 @@ type Options struct {
 
 // Feature implements the BDSMLR invite command.
 type Feature struct {
+	ctx       context.Context
 	guildID   string
 	log       *slog.Logger
 	store     *store.Store
 	cookie    string
 	userLogin string
 	client    *http.Client
+	startOnce sync.Once
 
 	// inviteMu serializes the rate-limit check and the send, so two button
 	// presses cannot both pass the daily limit.
 	inviteMu sync.Mutex
 }
 
-// New builds the bdsmlr feature.
-func New(opts Options) *Feature {
+// New builds the bdsmlr feature. The context controls the queued invite
+// retry loop.
+func New(ctx context.Context, opts Options) *Feature {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if opts.Log == nil {
 		opts.Log = slog.Default()
 	}
 	cookie := normalizeAccountCookie(opts.Session)
 	userLogin, _ := userLoginFromCookie(cookie)
 	return &Feature{
+		ctx:       ctx,
 		guildID:   opts.GuildID,
 		log:       opts.Log,
 		store:     opts.Store,
@@ -100,6 +107,26 @@ func (f *Feature) Register(b *bot.Bot) {
 	}
 	b.AddUserCommand(command(), f.handleCommand)
 	b.AddComponent(componentNamespace, f.handleComponent)
+	b.AddReadyHook(f.handleReady)
+}
+
+// handleReady retries queued invitations once per process start, so refreshing
+// BDSMLR_SESSION and restarting sends the saved invites.
+func (f *Feature) handleReady(_ context.Context, s *discordgo.Session) error {
+	f.startOnce.Do(func() {
+		go f.drainQueuedInvites(f.ctx, func(channelID, content string) {
+			if channelID == "" {
+				return
+			}
+			if _, err := s.ChannelMessageSend(channelID, content); err != nil {
+				f.log.Warn("posting the queued bdsmlr invite announcement",
+					"channel_id", channelID,
+					"err", err,
+				)
+			}
+		})
+	})
+	return nil
 }
 
 // handleCommand validates the address and asks for confirmation. The invite is
@@ -261,18 +288,34 @@ func (f *Feature) confirmInvite(ctx context.Context, s *discordgo.Session, i *di
 
 	message, err := f.sendInvite(workCtx, confirmation.Email)
 	if err != nil {
-		// The claim deleted the pending row. Restore it so a definite failure,
-		// such as a missing session or a rejected form, can be retried. A
-		// duplicate attempt to the same address is rejected by the site.
-		f.restoreConfirmation(workCtx, confirmation)
 		retry := confirmationComponents(confirmation.Token)
 		if errors.Is(err, errAccountSession) {
 			f.log.Warn("bdsmlr invite needs a session", "err", err)
+			if enqueueErr := f.store.EnqueueBDSMLRPendingInvite(
+				workCtx,
+				f.guildID,
+				confirmation.ChannelID,
+				confirmation.UserID,
+				confirmation.Email,
+				admin,
+			); enqueueErr != nil {
+				f.log.Error("queueing bdsmlr invite", "err", enqueueErr)
+				f.restoreConfirmation(workCtx, confirmation)
+				return bot.EditEphemeralWithComponents(s, i,
+					"bdsmlr invitations are temporarily unavailable. You can try again with the button below.",
+					retry,
+				)
+			}
+			f.notifySessionExpired(workCtx, s)
 			return bot.EditEphemeralWithComponents(s, i,
-				"The bdsmlr session is missing or expired. An admin needs to set `BDSMLR_SESSION` to a fresh cookie header copied from a signed-in account.bdsmlr.com session.\n\nYou can try again with the button below.",
-				retry,
+				queuedInviteMessage(confirmation.Email),
+				[]discordgo.MessageComponent{},
 			)
 		}
+		// The claim deleted the pending row. Restore it so a rejected form can
+		// be retried. A duplicate attempt to the same address is rejected by
+		// the site.
+		f.restoreConfirmation(workCtx, confirmation)
 		f.log.Warn("bdsmlr invite failed", "email", confirmation.Email, "err", err)
 		return bot.EditEphemeralWithComponents(s, i,
 			"I could not send the invite: "+err.Error()+"\n\nYou can try again with the button below.",
@@ -308,6 +351,93 @@ func (f *Feature) confirmInvite(ctx context.Context, s *discordgo.Session, i *di
 		fmt.Sprintf("Invitation sent to **%s**. bdsmlr will email them a link to join.", confirmation.Email),
 		[]discordgo.MessageComponent{},
 	)
+}
+
+// notifySessionExpired posts an alert in the reboot status channel every time
+// a member tries to invite while BDSMLR_SESSION is unusable.
+func (f *Feature) notifySessionExpired(ctx context.Context, s *discordgo.Session) {
+	settings, err := f.store.GetGuildSettings(ctx, f.guildID)
+	if err != nil {
+		f.log.Warn("loading settings for the bdsmlr session alert", "err", err)
+		return
+	}
+	if settings == nil || settings.BotMetaChannelID == "" {
+		f.log.Debug("bot metadata channel not configured; skipping bdsmlr session alert")
+		return
+	}
+	count, err := f.store.CountBDSMLRPendingInvites(ctx, f.guildID)
+	if err != nil {
+		f.log.Warn("counting queued bdsmlr invites", "err", err)
+	}
+	if _, err := s.ChannelMessageSend(settings.BotMetaChannelID, sessionExpiredAlert(count)); err != nil {
+		f.log.Warn("posting the bdsmlr session alert",
+			"channel_id", settings.BotMetaChannelID,
+			"err", err,
+		)
+	}
+}
+
+// drainQueuedInvites sends saved invitations oldest first. A session error
+// stops the pass and leaves the rest queued for the next restart.
+func (f *Feature) drainQueuedInvites(ctx context.Context, announce func(channelID, content string)) {
+	if f.store == nil {
+		return
+	}
+	invites, err := f.store.ListBDSMLRPendingInvites(ctx, f.guildID)
+	if err != nil {
+		f.log.Error("listing queued bdsmlr invites", "err", err)
+		return
+	}
+	for _, invite := range invites {
+		if ctx.Err() != nil {
+			return
+		}
+		inviteCtx, cancel := context.WithTimeout(ctx, 90*time.Second)
+		err := f.deliverQueuedInvite(inviteCtx, invite, announce)
+		cancel()
+		if err == nil {
+			continue
+		}
+		if errors.Is(err, errAccountSession) {
+			f.log.Warn("queued bdsmlr invites need a session", "err", err)
+			return
+		}
+		f.log.Warn("sending queued bdsmlr invite failed",
+			"id", invite.ID,
+			"user_id", invite.UserID,
+			"err", err,
+		)
+		if setErr := f.store.SetBDSMLRPendingInviteError(ctx, invite.ID, err.Error()); setErr != nil {
+			f.log.Error("recording queued bdsmlr invite error", "id", invite.ID, "err", setErr)
+		}
+	}
+}
+
+func (f *Feature) deliverQueuedInvite(ctx context.Context, invite store.BDSMLRPendingInvite, announce func(channelID, content string)) error {
+	f.inviteMu.Lock()
+	defer f.inviteMu.Unlock()
+
+	message, err := f.sendInvite(ctx, invite.Email)
+	if err != nil {
+		return err
+	}
+	if !invite.Admin {
+		if err := f.store.RecordBDSMLRInvite(ctx, f.guildID, invite.UserID); err != nil {
+			f.log.Error("recording queued bdsmlr invite", "user_id", invite.UserID, "err", err)
+		}
+	}
+	if err := f.store.DeleteBDSMLRPendingInvite(ctx, invite.ID); err != nil {
+		f.log.Error("deleting sent queued bdsmlr invite", "id", invite.ID, "err", err)
+	}
+	if invite.ChannelID != "" && announce != nil {
+		announce(invite.ChannelID, publicInviteMessage(invite.UserID))
+	}
+	f.log.Info("queued bdsmlr invite sent",
+		"user_id", invite.UserID,
+		"email", invite.Email,
+		"message", message,
+	)
+	return nil
 }
 
 // inviteAllowed reports whether the member may send an invite now. next is the
@@ -383,6 +513,27 @@ func confirmationComponents(token string) []discordgo.MessageComponent {
 			},
 		}},
 	}
+}
+
+func queuedInviteMessage(email string) string {
+	return fmt.Sprintf(
+		"bdsmlr invitations are temporarily unavailable. Your request for **%s** has been saved, and the invite will be sent automatically once service is restored. You do not need to try again.",
+		email,
+	)
+}
+
+func sessionExpiredAlert(count int) string {
+	queued := "Invite requests are queued."
+	switch count {
+	case 0:
+	case 1:
+		queued = "1 invite request is queued."
+	default:
+		queued = fmt.Sprintf("%d invite requests are queued.", count)
+	}
+	return "**BDSMLR session needs attention**\n\nBDSMLR_SESSION is missing or expired, so an invite request could not be sent. " +
+		queued +
+		" Update BDSMLR_SESSION and restart Grimoire to send them."
 }
 
 func rateLimitMessage(next time.Time) string {

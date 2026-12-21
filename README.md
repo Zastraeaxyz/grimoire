@@ -170,6 +170,16 @@ invited email address is never posted publicly.
 never logged, and it needs to be refreshed when the account-site session
 expires.
 
+If the session is missing or expired when a member confirms an invite, the bot
+queues the requested email instead of failing it. The member sees a short
+message saying the invitation will be sent automatically, and every failed
+request posts an alert in the `/settings bot-meta` channel with the number of
+queued invites. After `BDSMLR_SESSION` is refreshed and the bot restarts, it
+sends the queued invitations in order, announces each one in its original
+channel, and records successful sends against the member limit. Requests for
+the same email are queued once, and queue records are kept only until the
+invitation is sent.
+
 ## Stats reports
 
 `/settings stats channel:#stats` makes the bot keep a dashboard of bbdsmlr's

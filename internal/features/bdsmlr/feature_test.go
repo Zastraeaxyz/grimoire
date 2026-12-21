@@ -2,6 +2,8 @@ package bdsmlr
 
 import (
 	"context"
+	"io"
+	"net/http"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -131,6 +133,129 @@ func TestPublicInviteMessage(t *testing.T) {
 	message := publicInviteMessage("1234")
 	if message != "An invite has been sent to your email <@1234>" {
 		t.Fatalf("message = %q", message)
+	}
+}
+
+func TestQueuedInviteMessage(t *testing.T) {
+	message := queuedInviteMessage("friend@example.com")
+	if !strings.Contains(message, "friend@example.com") {
+		t.Fatal("queued message does not show the email")
+	}
+	if !strings.Contains(message, "sent automatically") {
+		t.Fatal("queued message does not explain the automatic retry")
+	}
+	if strings.Contains(message, "BDSMLR_SESSION") || strings.Contains(message, "cookie") {
+		t.Fatal("queued message exposes developer details")
+	}
+}
+
+func TestSessionExpiredAlert(t *testing.T) {
+	alert := sessionExpiredAlert(1)
+	if !strings.Contains(alert, "BDSMLR_SESSION") {
+		t.Fatal("alert does not name BDSMLR_SESSION")
+	}
+	if !strings.Contains(alert, "1 invite request is queued") {
+		t.Fatalf("alert = %q, want singular queued count", alert)
+	}
+	if strings.Contains(alert, "<@") {
+		t.Fatal("alert should not mention anyone")
+	}
+
+	alert = sessionExpiredAlert(3)
+	if !strings.Contains(alert, "3 invite requests are queued") {
+		t.Fatalf("alert = %q, want plural queued count", alert)
+	}
+}
+
+func TestDrainQueuedInvites(t *testing.T) {
+	var emailed []string
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			emailed = append(emailed, r.PostFormValue("invitee_email"))
+			_, _ = io.WriteString(w, successFixture)
+			return
+		}
+		_, _ = io.WriteString(w, sendFormFixture)
+	})
+
+	f := newTestFeature(t, handler)
+	f.store = testStore(t)
+	ctx := context.Background()
+
+	if err := f.store.EnqueueBDSMLRPendingInvite(ctx, "guild-1", "channel-1", "user-1", "first@example.com", false); err != nil {
+		t.Fatalf("Enqueue(first): %v", err)
+	}
+	if err := f.store.EnqueueBDSMLRPendingInvite(ctx, "guild-1", "channel-2", "user-2", "second@example.com", true); err != nil {
+		t.Fatalf("Enqueue(second): %v", err)
+	}
+
+	var announcements []string
+	f.drainQueuedInvites(ctx, func(channelID, content string) {
+		announcements = append(announcements, channelID+":"+content)
+	})
+
+	if len(emailed) != 2 || emailed[0] != "first@example.com" || emailed[1] != "second@example.com" {
+		t.Fatalf("emailed = %v, want both queued addresses in order", emailed)
+	}
+	count, err := f.store.CountBDSMLRPendingInvites(ctx, "guild-1")
+	if err != nil {
+		t.Fatalf("Count: %v", err)
+	}
+	if count != 0 {
+		t.Fatalf("pending count = %d, want 0", count)
+	}
+	first, err := f.store.LastBDSMLRInvite(ctx, "guild-1", "user-1")
+	if err != nil {
+		t.Fatalf("LastBDSMLRInvite: %v", err)
+	}
+	if first.IsZero() {
+		t.Fatal("member queued invite was not recorded for the limit")
+	}
+	second, err := f.store.LastBDSMLRInvite(ctx, "guild-1", "user-2")
+	if err != nil {
+		t.Fatalf("LastBDSMLRInvite(admin): %v", err)
+	}
+	if !second.IsZero() {
+		t.Fatal("admin queued invite should not consume the member limit")
+	}
+	if len(announcements) != 2 {
+		t.Fatalf("announcements = %v, want two", announcements)
+	}
+	if announcements[0] != "channel-1:"+publicInviteMessage("user-1") {
+		t.Fatalf("first announcement = %q", announcements[0])
+	}
+	if announcements[1] != "channel-2:"+publicInviteMessage("user-2") {
+		t.Fatalf("second announcement = %q", announcements[1])
+	}
+}
+
+func TestDrainQueuedInvitesStopsOnSessionError(t *testing.T) {
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "/wp-login.php?action=bpnoaccess", http.StatusFound)
+	})
+	f := newTestFeature(t, handler)
+	f.store = testStore(t)
+	ctx := context.Background()
+
+	if err := f.store.EnqueueBDSMLRPendingInvite(ctx, "guild-1", "channel-1", "user-1", "first@example.com", false); err != nil {
+		t.Fatalf("Enqueue(first): %v", err)
+	}
+	if err := f.store.EnqueueBDSMLRPendingInvite(ctx, "guild-1", "channel-1", "user-2", "second@example.com", false); err != nil {
+		t.Fatalf("Enqueue(second): %v", err)
+	}
+
+	announced := false
+	f.drainQueuedInvites(ctx, func(string, string) { announced = true })
+
+	count, err := f.store.CountBDSMLRPendingInvites(ctx, "guild-1")
+	if err != nil {
+		t.Fatalf("Count: %v", err)
+	}
+	if count != 2 {
+		t.Fatalf("pending count = %d, want both invites left queued", count)
+	}
+	if announced {
+		t.Fatal("no invite should be announced when the session is expired")
 	}
 }
 

@@ -92,7 +92,7 @@ func run() error {
 		RedditIncludeNSFW:  cfg.RedditIncludeNSFW,
 	}).Register(b)
 
-	bdsmlr.New(bdsmlr.Options{
+	bdsmlr.New(ctx, bdsmlr.Options{
 		GuildID: cfg.GuildID,
 		Session: cfg.BDSMLRSession,
 		Store:   st,

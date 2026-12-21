@@ -61,7 +61,7 @@ func newTestFeature(t *testing.T, handler http.Handler) *Feature {
 		srv.Close()
 	})
 
-	return New(Options{
+	return New(context.Background(), Options{
 		GuildID: "guild-1",
 		Session: "wordpress_logged_in_test=testmember%7C1795649467%7Ctoken%7Chmac; wordpress_sec_test=testmember%7C1795649467%7Ctoken2%7Chmac2; v2_session=ignored",
 		Log:     slog.New(slog.NewTextHandler(io.Discard, nil)),
