@@ -158,6 +158,77 @@ func TestBDSMLRInviteRateLimit(t *testing.T) {
 	}
 }
 
+func TestBDSMLRPendingInvites(t *testing.T) {
+	ctx := context.Background()
+	st := newTestStore(t)
+
+	if err := st.EnqueueBDSMLRPendingInvite(ctx, "guild-1", "channel-1", "user-1", "first@example.com", false); err != nil {
+		t.Fatalf("EnqueueBDSMLRPendingInvite: %v", err)
+	}
+	if err := st.EnqueueBDSMLRPendingInvite(ctx, "guild-1", "channel-2", "user-2", "second@example.com", true); err != nil {
+		t.Fatalf("EnqueueBDSMLRPendingInvite(second): %v", err)
+	}
+	// The same email in the same guild is queued only once.
+	if err := st.EnqueueBDSMLRPendingInvite(ctx, "guild-1", "channel-3", "user-3", "first@example.com", false); err != nil {
+		t.Fatalf("EnqueueBDSMLRPendingInvite(duplicate): %v", err)
+	}
+
+	count, err := st.CountBDSMLRPendingInvites(ctx, "guild-1")
+	if err != nil {
+		t.Fatalf("CountBDSMLRPendingInvites: %v", err)
+	}
+	if count != 2 {
+		t.Fatalf("count = %d, want 2", count)
+	}
+
+	invites, err := st.ListBDSMLRPendingInvites(ctx, "guild-1")
+	if err != nil {
+		t.Fatalf("ListBDSMLRPendingInvites: %v", err)
+	}
+	if len(invites) != 2 {
+		t.Fatalf("invites = %d, want 2", len(invites))
+	}
+	if invites[0].Email != "first@example.com" || invites[0].UserID != "user-1" || invites[0].ChannelID != "channel-1" || invites[0].Admin {
+		t.Fatalf("first invite = %+v", invites[0])
+	}
+	if invites[1].Email != "second@example.com" || !invites[1].Admin {
+		t.Fatalf("second invite = %+v", invites[1])
+	}
+	if invites[0].CreatedAt.IsZero() {
+		t.Fatal("expected a creation time")
+	}
+
+	if err := st.SetBDSMLRPendingInviteError(ctx, invites[0].ID, "temporary failure"); err != nil {
+		t.Fatalf("SetBDSMLRPendingInviteError: %v", err)
+	}
+	invites, err = st.ListBDSMLRPendingInvites(ctx, "guild-1")
+	if err != nil {
+		t.Fatalf("ListBDSMLRPendingInvites after error: %v", err)
+	}
+	if invites[0].LastError != "temporary failure" {
+		t.Fatalf("LastError = %q, want temporary failure", invites[0].LastError)
+	}
+
+	if err := st.DeleteBDSMLRPendingInvite(ctx, invites[0].ID); err != nil {
+		t.Fatalf("DeleteBDSMLRPendingInvite: %v", err)
+	}
+	count, err = st.CountBDSMLRPendingInvites(ctx, "guild-1")
+	if err != nil {
+		t.Fatalf("CountBDSMLRPendingInvites after delete: %v", err)
+	}
+	if count != 1 {
+		t.Fatalf("count = %d, want 1", count)
+	}
+
+	other, err := st.CountBDSMLRPendingInvites(ctx, "guild-2")
+	if err != nil {
+		t.Fatalf("CountBDSMLRPendingInvites(other): %v", err)
+	}
+	if other != 0 {
+		t.Fatalf("other guild count = %d, want 0", other)
+	}
+}
+
 func TestBDSMLRMethodsNeedNoSettings(t *testing.T) {
 	ctx := context.Background()
 	st := newTestStore(t)
